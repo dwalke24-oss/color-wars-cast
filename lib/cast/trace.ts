@@ -3,13 +3,56 @@
 // every line, with its tokens, cost and timing in `line`, and sends (flushes)
 // to Langfuse after it.
 //
-// Build it with the prompt in specs/module-6/instructions.md (Step 4).
-// The rules are in specs/module-6/spec.md, section 3.
+// The rules are in specs/module-6/spec.md, section 3:
+// - No Langfuse keys: send nothing.
+// - One trace per broadcast, named "broadcast", with the broadcast id as its
+//   session id.
+// - One "commentary-line" generation per line, with the model, what the
+//   commentator was told and said, its tokens, cost, latency and metadata.
+// - Do not flush here: the app does it after the reply.
+import { propagateAttributes, startObservation } from "@langfuse/tracing";
+import { isLangfuseConfigured, traceParent } from "@/lib/ai/langfuse";
 import type { TracedLine } from "@/lib/live/report";
 
 export async function traceLine(line: TracedLine): Promise<void> {
-  // TODO (Step 4): send `line` to Langfuse with startObservation() from
-  // "@langfuse/tracing". Do nothing when isLangfuseConfigured() from
-  // lib/ai/langfuse.ts is false (no keys).
-  void line;
+  if (!isLangfuseConfigured()) return;
+
+  // The same broadcast id always gives the same trace, so every line of one
+  // broadcast lands in one trace, even when they come in different requests.
+  const parentSpanContext = await traceParent(line.broadcastId);
+
+  propagateAttributes(
+    { sessionId: line.broadcastId, traceName: "broadcast" },
+    () => {
+      const generation = startObservation(
+        "commentary-line",
+        {
+          model: line.model,
+          input: line.update,
+          output: line.transcript,
+          // Langfuse shows startTime to completionStartTime as the latency.
+          ...(line.firstAudioAt
+            ? { completionStartTime: new Date(line.firstAudioAt) }
+            : {}),
+          usageDetails: line.tokens,
+          costDetails: line.cost,
+          metadata: {
+            gameId: line.gameId,
+            line: line.line,
+            energy: line.energy,
+            persona: line.persona,
+            voice: line.voice,
+            latencyMs: line.latencyMs,
+            audioSeconds: line.audioSeconds,
+          },
+        },
+        {
+          asType: "generation",
+          startTime: new Date(line.sentAt),
+          parentSpanContext,
+        },
+      );
+      generation.end(new Date(line.endedAt));
+    },
+  );
 }
